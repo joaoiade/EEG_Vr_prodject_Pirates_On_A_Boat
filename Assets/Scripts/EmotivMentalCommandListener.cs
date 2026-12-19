@@ -6,8 +6,8 @@ using EmotivUnityPlugin;
 
 public class EmotivMentalCommandListener : MonoBehaviour
 {
-    public static bool IsFocused {get; private set;}
-    
+    public static bool IsFocused { get; private set; }
+
     [Header("Cortex app credentials (never commit the secret)")]
     [SerializeField] string clientId;
     [SerializeField] string clientSecret;
@@ -21,23 +21,26 @@ public class EmotivMentalCommandListener : MonoBehaviour
     [Header("Focus")]
     [SerializeField] string actionName = "push";
     [SerializeField, Range(0f, 1f)] float minPower = 0.3f;
-    [SerializeField] private float relaxDelay = 1f;
+    [SerializeField] float relaxDelay = 1f;
     [SerializeField] bool debugForceFocus;
 
-    private volatile float power;
-    private float lastFocusTime = -999f;
-    
     [Tooltip("Seconds without any sample from the headset before it counts as disconnected.")]
     [SerializeField] float noDataTimeout = 1f;
-
-    volatile int samples;
-    int seenSamples;
-    float lastSampleTime = -999f;
-    bool hadData;
+    [Tooltip("Writes the received command and power to the Console once per second, and every focus change.")]
+    [SerializeField] bool logSamples = true;
 
     EmotivUnityItf itf;
     DataStreamManager dsm;
     volatile bool sessionReady;
+    volatile float power;
+    volatile string lastAct = "";
+    volatile int samples;
+
+    int seenSamples;
+    float lastSampleTime = -999f;
+    float lastFocusTime = -999f;
+    float nextSampleLog;
+    bool hadData;
 
     IEnumerator Start()
     {
@@ -64,36 +67,17 @@ public class EmotivMentalCommandListener : MonoBehaviour
         Debug.Log("[Emotiv] Authorized.");
 
         dsm.ScanHeadsets();
-
-        waited = 0f;
-        while (dsm.GetDetectedHeadsets().Count == 0)
-        {
-            waited += Time.unscaledDeltaTime;
-            if (waited > 30f)
-            {
-                Debug.LogError("[Emotiv] No headset detected. Is the virtual device powered on AND connected in the Launcher?");
-                yield break;
-            }
-            yield return null;
-        }
+        yield return Wait(() => dsm.GetDetectedHeadsets().Count > 0, 30f,
+            "No headset detected. Is the virtual device powered on AND connected in the Launcher?");
+        if (dsm.GetDetectedHeadsets().Count == 0) yield break;
 
         itf.CreateSessionWithHeadset(headsetId);
-        waited = 0f;
-        while (!sessionReady)
-        {
-            waited += Time.unscaledDeltaTime;
-            if (waited > 30f) { Debug.LogError("[Emotiv] Session was not activated."); yield break; }
-            yield return null;
-        }
+        yield return Wait(() => sessionReady, 30f, "Session was not activated.");
+        if (!sessionReady) yield break;
         Debug.Log("[Emotiv] Session active.");
 
         itf.LoadProfile(profileName);
-        waited = 0f;
-        while (!itf.IsProfileLoaded && waited < 15f)
-        {
-            waited += Time.unscaledDeltaTime;
-            yield return null;
-        }
+        yield return Wait(() => itf.IsProfileLoaded, 15f, null);
         if (!itf.IsProfileLoaded)
             Debug.LogWarning("[Emotiv] Profile not confirmed as loaded; subscribing anyway.");
 
@@ -101,23 +85,38 @@ public class EmotivMentalCommandListener : MonoBehaviour
         Debug.Log("[Emotiv] Subscribed to 'com'. Set a detection in the Launcher's virtual device.");
     }
 
+    static IEnumerator Wait(Func<bool> done, float timeout, string error)
+    {
+        for (float t = 0f; !done(); t += Time.unscaledDeltaTime)
+        {
+            if (t > timeout)
+            {
+                if (error != null) Debug.LogError("[Emotiv] " + error);
+                yield break;
+            }
+            yield return null;
+        }
+    }
+
     void OnSessionActivated(object sender, string activatedHeadsetId) => sessionReady = true;
 
     void OnMentalCommand(object sender, MentalCommandEventArgs e)
     {
+        lastAct = e.Act ?? "";
         power = e.Act == actionName ? (float)e.Pow : 0f;
         samples++;
     }
 
     void Update()
     {
+        float now = Time.time;
         if (samples != seenSamples)
         {
             seenSamples = samples;
-            lastSampleTime = Time.time;
+            lastSampleTime = now;
         }
 
-        bool hasData = Time.time - lastSampleTime <= noDataTimeout;
+        bool hasData = now - lastSampleTime <= noDataTimeout;
         if (hasData != hadData)
         {
             hadData = hasData;
@@ -127,15 +126,25 @@ public class EmotivMentalCommandListener : MonoBehaviour
 
         bool pushing = hasData && minPower > 0f && power >= minPower;
 
+        if (logSamples && hasData && now >= nextSampleLog)
+        {
+            nextSampleLog = now + 1f;
+            Debug.Log($"[Emotiv] Sample: '{lastAct}' power {power:0.00} (need '{actionName}' >= {minPower:0.00}) -> {(pushing ? "focused" : "not focused")}");
+        }
+
+        bool wasFocused = IsFocused;
         if (debugForceFocus || pushing)
         {
             IsFocused = true;
-            lastFocusTime = Time.time;
+            lastFocusTime = now;
         }
-        else if (Time.time - lastFocusTime > relaxDelay)
+        else if (now - lastFocusTime > relaxDelay)
         {
             IsFocused = false;
         }
+
+        if (logSamples && IsFocused != wasFocused)
+            Debug.Log(IsFocused ? "[BCI] Focused" : "[BCI] Relaxed");
     }
 
     void OnDestroy()

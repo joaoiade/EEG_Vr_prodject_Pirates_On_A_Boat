@@ -1,26 +1,37 @@
+using System.Collections;
 using UnityEngine;
 using UnityEngine.Events;
 
 public class GazeButton : MonoBehaviour
 {
     public UnityEvent OnPressed;
-    
-    [SerializeField] bool punchOnPress =  true;
 
-    private Vector3 baseScale;
-    private float punchUntil;
-    
+    [SerializeField] bool punchOnPress = true;
+
+    Vector3 baseScale;
+    Coroutine punch;
+
     void Awake() => baseScale = transform.localScale;
+
+    void OnDisable()
+    {
+        punch = null;
+        transform.localScale = baseScale;
+    }
 
     public void Press()
     {
         OnPressed.Invoke();
-        if (punchOnPress) punchUntil = Time.time + 0.15f;
+        if (!punchOnPress) return;
+        if (punch != null) StopCoroutine(punch);
+        punch = StartCoroutine(Punch());
     }
 
-    void Update()
+    IEnumerator Punch()
     {
-        if (!punchOnPress) return;
-        transform.localScale = Time.time < punchUntil ? baseScale * 0.9f: baseScale;
+        transform.localScale = baseScale * 0.9f;
+        yield return new WaitForSeconds(0.15f);
+        transform.localScale = baseScale;
+        punch = null;
     }
 }

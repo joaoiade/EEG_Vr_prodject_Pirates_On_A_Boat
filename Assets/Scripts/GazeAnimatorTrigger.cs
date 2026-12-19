@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.Rendering;
 using UnityEngine.UI;
 
 public class GazeAnimatorTrigger : MonoBehaviour
@@ -49,73 +50,85 @@ public class GazeAnimatorTrigger : MonoBehaviour
     [SerializeField] Color rayFocused = Color.green;
     [SerializeField] bool logChanges = true;
 
-    readonly Dictionary<Animator, float> stopAt = new Dictionary<Animator, float>();
-    readonly List<Animator> expired = new List<Animator>();
-    readonly HashSet<Animator> warned = new HashSet<Animator>();
+    struct Running
+    {
+        public float stopAt;
+        public int owner;
+    }
 
+    static readonly IComparer<RaycastHit> ByDistance =
+        Comparer<RaycastHit>.Create((a, b) => a.distance.CompareTo(b.distance));
+
+    readonly Dictionary<Animator, Running> running = new Dictionary<Animator, Running>();
+    readonly Dictionary<Animator, bool> drivable = new Dictionary<Animator, bool>();
+    readonly HashSet<Animator> warned = new HashSet<Animator>();
+    readonly List<Animator> scratch = new List<Animator>();
     readonly RaycastHit[] hits = new RaycastHit[16];
-    Collider lastCollider;
+
     Component target;
     float progress;
     bool fired;
     int boolHash;
+    int currentOwner = -1;
 
-    LineRenderer line;
-    GameObject ringRoot;
-    LineRenderer ringBack, ringFill;
+    LineRenderer line, ringBack, ringFill;
+    GameObject ring;
+    Vector3[] unitCircle, backPositions;
 
     void Awake()
     {
         boolHash = Animator.StringToHash(boolName);
         if (gazeOrigin == null) Debug.LogError("[Gaze] Gaze Origin is empty. Drag CenterEyeAnchor into it.", this);
-        if (showRay) line = CreateLine("GazeRay", transform, rayWidth, false, 3100);
+
+        if (showRay)
+        {
+            line = CreateLine("GazeRay", transform, false, 3100);
+            line.startWidth = line.endWidth = rayWidth;
+        }
         if (showRing) CreateRing();
     }
 
     void Start()
     {
-        Debug.Log($"[Gaze] Running on '{name}'. Layers: {LayersToText(layers)}. Add colliders: {addCollidersToUIButtons}");
-        if (addCollidersToUIButtons) AddUIButtonColliders();
+        if (addCollidersToUIButtons) PrepareUIButtons();
+    }
+
+    void OnEnable()
+    {
+        if (line != null) line.enabled = true;
     }
 
     void OnDisable()
     {
         SetTarget(null);
-        if (ringRoot != null) ringRoot.SetActive(false);
+        if (line != null) line.enabled = false;
+        if (ring != null) ring.SetActive(false);
     }
 
     void Update()
     {
         if (gazeOrigin == null) return;
-        float dt = Time.deltaTime;
 
         Vector3 start = gazeOrigin.position;
         Vector3 dir = gazeOrigin.forward;
         Vector3 end = start + dir * maxDistance;
-        Component hit = null;
-        float hitDistance = maxDistance;
+        float distance = maxDistance;
 
-        if (Cast(start, dir, out RaycastHit info, out hit))
+        if (Cast(start, dir, out var info, out var hit))
         {
-            if (info.collider != lastCollider && logChanges)
-                Debug.Log($"[Gaze] Ray hits collider '{info.collider.name}' (layer {LayerMask.LayerToName(info.collider.gameObject.layer)})");
-            lastCollider = info.collider;
             end = info.point;
-            hitDistance = info.distance > 0f ? info.distance : Vector3.Distance(start, info.point);
+            distance = info.distance > 0f ? info.distance : Vector3.Distance(start, end);
         }
-        else lastCollider = null;
-
         if (hit != target) SetTarget(hit);
 
-        bool focused = EmotivMentalCommandListener.IsFocused;
         bool isButton = target is Button || target is GazeButton;
         bool usable = target != null && CanUse(target);
-        bool ready = usable && (focused || (isButton && !buttonsNeedFocus));
-        float delay = Mathf.Max(0.0001f, isButton ? buttonDelay : selectDelay);
+        bool ready = usable && (EmotivMentalCommandListener.IsFocused || (isButton && !buttonsNeedFocus));
 
         if (usable && !fired)
         {
-            progress = Mathf.Clamp01(progress + (ready ? dt : -dt) / delay);
+            float delay = Mathf.Max(0.0001f, isButton ? buttonDelay : selectDelay);
+            progress = Mathf.Clamp01(progress + (ready ? Time.deltaTime : -Time.deltaTime) / delay);
             if (progress >= 1f)
             {
                 Fire(target);
@@ -123,23 +136,10 @@ public class GazeAnimatorTrigger : MonoBehaviour
             }
         }
 
-        if (fired && ready && target is Animator running)
-            stopAt[running] = Time.time + keepAlive;
+        if (fired && ready && target is Animator looked) KeepAlive(looked);
+        StopExpired();
 
-        foreach (var pair in stopAt)
-            if (Time.time >= pair.Value) expired.Add(pair.Key);
-        foreach (var a in expired)
-        {
-            if (a != null)
-            {
-                a.SetBool(boolHash, false);
-                if (logChanges) Debug.Log("[Gaze] Stop " + a.name);
-            }
-            stopAt.Remove(a);
-        }
-        expired.Clear();
-
-        Color c = !usable ? rayNothing : (ready ? rayFocused : rayLooking);
+        Color c = !usable ? rayNothing : ready ? rayFocused : rayLooking;
         Debug.DrawLine(start, end, c);
         if (line != null)
         {
@@ -147,8 +147,45 @@ public class GazeAnimatorTrigger : MonoBehaviour
             line.SetPosition(1, end);
             line.startColor = line.endColor = c;
         }
+        DrawRing(usable && !fired, end, dir, distance);
+    }
 
-        DrawRing(usable && !fired, end, dir, hitDistance, progress);
+    public void SetOwner(int owner)
+    {
+        if (owner == currentOwner) return;
+        currentOwner = owner;
+
+        int background = 0;
+        foreach (var pair in running)
+        {
+            if (pair.Value.owner == owner) scratch.Add(pair.Key);
+            else background++;
+        }
+        foreach (var a in scratch) KeepAlive(a);
+        scratch.Clear();
+
+        if (background > 0) Log($"{background} animation(s) from other characters keep running in the background.");
+    }
+
+    void KeepAlive(Animator a) =>
+        running[a] = new Running { stopAt = Time.time + keepAlive, owner = currentOwner };
+
+    void StopExpired()
+    {
+        if (running.Count == 0) return;
+
+        float now = Time.time;
+        foreach (var pair in running)
+            if (pair.Value.owner == currentOwner && now >= pair.Value.stopAt) scratch.Add(pair.Key);
+
+        foreach (var a in scratch)
+        {
+            running.Remove(a);
+            if (a == null) continue;
+            a.SetBool(boolHash, false);
+            Log("Stop " + a.name);
+        }
+        scratch.Clear();
     }
 
     bool Cast(Vector3 start, Vector3 dir, out RaycastHit best, out Component found)
@@ -159,46 +196,51 @@ public class GazeAnimatorTrigger : MonoBehaviour
         best = default;
         found = null;
         if (n == 0) return false;
+        if (n > 1) System.Array.Sort(hits, 0, n, ByDistance);
 
-        System.Array.Sort(hits, 0, n, ByDistance);
         best = hits[0];
-
         float limit = hits[0].distance + panelDepth;
         for (int i = 0; i < n && hits[i].distance <= limit; i++)
         {
             var t = Resolve(hits[i].collider);
             if (t == null) continue;
-            best = hits[i];
+
+            if (t is Animator)
+            {
+                if (found == null) { found = t; best = hits[i]; }
+                continue;
+            }
+
             found = t;
+            best = hits[i];
             break;
         }
         return true;
     }
 
-    static readonly IComparer<RaycastHit> ByDistance =
-        Comparer<RaycastHit>.Create((a, b) => a.distance.CompareTo(b.distance));
-
-    static Component Resolve(Collider col)
+    Component Resolve(Collider col)
     {
-        var ui = col.GetComponentInParent<Button>();
-        if (ui != null) return ui;
-        var gb = col.GetComponentInParent<GazeButton>();
-        if (gb != null) return gb;
-        return col.GetComponentInParent<Animator>();
+        var button = col.GetComponentInParent<Button>();
+        if (button != null) return button;
+
+        var gazeButton = col.GetComponentInParent<GazeButton>();
+        if (gazeButton != null) return gazeButton;
+
+        if (col.GetComponentInParent<Canvas>() != null) return null;
+
+        var a = col.GetComponentInParent<Animator>();
+        return a != null && gazeOrigin.IsChildOf(a.transform) ? null : a;
     }
 
     void SetTarget(Component next)
     {
-        if (logChanges)
-            Debug.Log("[Gaze] Looking at: " + (next != null ? next.name : "nothing"));
+        Log("Looking at: " + (next != null ? next.name : "nothing"));
 
-        if (target is Button oldButton) PointerEvent(oldButton, ExecuteEvents.pointerExitHandler);
+        if (target is Button oldButton) SendPointer(oldButton, ExecuteEvents.pointerExitHandler);
         target = next;
         progress = 0f;
-
-        fired = target is Animator a && stopAt.ContainsKey(a);
-
-        if (target is Button newButton) PointerEvent(newButton, ExecuteEvents.pointerEnterHandler);
+        fired = target is Animator a && running.ContainsKey(a);
+        if (target is Button newButton) SendPointer(newButton, ExecuteEvents.pointerEnterHandler);
     }
 
     bool CanUse(Component t)
@@ -217,13 +259,13 @@ public class GazeAnimatorTrigger : MonoBehaviour
         switch (t)
         {
             case Animator a:
-                if (logChanges) Debug.Log("[Gaze] Start " + a.name);
-                stopAt[a] = Time.time + keepAlive;
+                Log("Start " + a.name);
+                KeepAlive(a);
                 a.SetBool(boolHash, true);
                 break;
 
             case Button b:
-                if (logChanges) Debug.Log("[Gaze] Press button " + b.name);
+                Log("Press button " + b.name);
                 if (EventSystem.current != null)
                     ExecuteEvents.Execute(b.gameObject, new BaseEventData(EventSystem.current), ExecuteEvents.submitHandler);
                 else
@@ -231,180 +273,174 @@ public class GazeAnimatorTrigger : MonoBehaviour
                 break;
 
             case GazeButton g:
-                if (logChanges) Debug.Log("[Gaze] Press button " + g.name);
+                Log("Press button " + g.name);
                 g.Press();
                 break;
         }
     }
 
-    static void PointerEvent<T>(Button b, ExecuteEvents.EventFunction<T> handler) where T : IEventSystemHandler
+    static void SendPointer<T>(Button b, ExecuteEvents.EventFunction<T> handler) where T : IEventSystemHandler
     {
-        if (b == null || EventSystem.current == null) return;
-        ExecuteEvents.Execute(b.gameObject, new PointerEventData(EventSystem.current), handler);
+        if (b != null && EventSystem.current != null)
+            ExecuteEvents.Execute(b.gameObject, new PointerEventData(EventSystem.current), handler);
     }
 
     bool CanDrive(Animator a)
     {
+        if (!a.isActiveAndEnabled) return Refuse(a, "its Animator component is disabled");
+        if (a.runtimeAnimatorController == null) return Refuse(a, "its Animator has no Controller assigned");
+        if (drivable.TryGetValue(a, out bool ok)) return ok || Refuse(a, null);
+
+        var parameters = a.parameters;
+        var match = System.Array.Find(parameters, p => p.nameHash == boolHash);
         string problem = null;
-        if (!a.isActiveAndEnabled) problem = "its Animator component is disabled";
-        else if (a.runtimeAnimatorController == null) problem = "its Animator has no Controller assigned";
-        else
+        if (match == null)
         {
-            bool found = false;
-            foreach (var p in a.parameters)
-            {
-                if (p.nameHash != boolHash) continue;
-                found = true;
-                if (p.type != AnimatorControllerParameterType.Bool)
-                    problem = $"parameter '{boolName}' is a {p.type}, it must be a Bool";
-            }
-            if (!found)
-            {
-                var names = new List<string>();
-                foreach (var p in a.parameters) names.Add($"{p.name} ({p.type})");
-                problem = $"its controller has no Bool called '{boolName}'. Parameters it has: " +
-                          (names.Count > 0 ? string.Join(", ", names) : "none");
-            }
+            var names = System.Array.ConvertAll(parameters, p => $"{p.name} ({p.type})");
+            problem = $"its controller has no Bool called '{boolName}'. Parameters it has: " +
+                      (names.Length > 0 ? string.Join(", ", names) : "none");
+        }
+        else if (match.type != AnimatorControllerParameterType.Bool)
+        {
+            problem = $"parameter '{boolName}' is a {match.type}, it must be a Bool";
         }
 
-        if (problem != null && warned.Add(a))
-            Debug.LogError($"[Gaze] Can't animate '{a.name}': {problem}.", a);
-        return problem == null;
+        drivable[a] = problem == null;
+        return problem == null || Refuse(a, problem);
     }
 
-    void AddUIButtonColliders()
+    bool Refuse(Animator a, string problem)
+    {
+        if (problem != null && warned.Add(a))
+            Debug.LogError($"[Gaze] Can't animate '{a.name}': {problem}.", a);
+        return false;
+    }
+
+    void PrepareUIButtons()
     {
 #if UNITY_2023_1_OR_NEWER
         var buttons = FindObjectsByType<Button>(FindObjectsInactive.Include, FindObjectsSortMode.None);
 #else
         var buttons = FindObjectsOfType<Button>(true);
 #endif
-        Debug.Log($"[Gaze] Found {buttons.Length} UI Button(s).");
-        var blockedCanvases = new HashSet<Canvas>();
+        var canvases = new HashSet<Canvas>();
         foreach (var b in buttons)
         {
             var canvas = b.GetComponentInParent<Canvas>(true);
-            if (canvas == null)
-            {
-                Debug.LogWarning($"[Gaze] Button '{b.name}' skipped: it isn't inside a Canvas.", b);
-                continue;
-            }
+            if (canvas == null) continue;
             if (canvas.renderMode != RenderMode.WorldSpace)
             {
-                Debug.LogWarning($"[Gaze] Button '{b.name}' skipped: Canvas '{canvas.name}' is '{canvas.renderMode}', it must be 'World Space'.", b);
+                Debug.LogWarning($"[Gaze] Button '{b.name}' skipped: Canvas '{canvas.name}' must be 'World Space'.", b);
                 continue;
             }
 
-            if (rayStopsAtCanvas && blockedCanvases.Add(canvas)) AddCanvasCollider(canvas);
+            if (rayStopsAtCanvas && canvases.Add(canvas) && canvas.GetComponent<Collider>() == null)
+                AddPanelCollider(canvas.gameObject, 1f, "Canvas");
 
-            var rect = ((RectTransform)b.transform).rect;
-            var box = b.GetComponent<BoxCollider>();
-            string action = "already had a Box Collider";
-            if (box == null && b.GetComponent<Collider>() == null)
+            var col = b.GetComponent<Collider>();
+            if (col == null)
             {
-                box = b.gameObject.AddComponent<BoxCollider>();
-                box.center = rect.center;
-                box.size = new Vector3(rect.width, rect.height, 10f);
-                box.isTrigger = true;
-                action = "added a Box Collider";
+                AddPanelCollider(b.gameObject, 10f, "Button");
             }
-
-            Vector3 world = box != null ? Vector3.Scale(box.size, b.transform.lossyScale) : Vector3.zero;
-            Debug.Log($"[Gaze] Button '{b.name}': {action}, layer '{LayerMask.LayerToName(b.gameObject.layer)}', " +
-                      $"size {world.x:0.###} x {world.y:0.###} m, active {b.gameObject.activeInHierarchy}.", b);
-
-            if ((layers.value & (1 << b.gameObject.layer)) == 0)
-                Debug.LogWarning($"[Gaze] Button '{b.name}' is on layer '{LayerMask.LayerToName(b.gameObject.layer)}', " +
-                                 "which isn't in Layers on GazeAnimatorTrigger, so the ray will ignore it.", b);
+            else
+            {
+                if (!col.enabled)
+                {
+                    col.enabled = true;
+                    Log($"Button '{b.name}' had a disabled collider, switched it on.");
+                }
+                WarnIfLayerIgnored(b.gameObject, "Button");
+            }
         }
     }
 
-    void AddCanvasCollider(Canvas canvas)
+    void AddPanelCollider(GameObject go, float depth, string kind)
     {
-        if (canvas.GetComponent<Collider>() != null) return;
-        var rect = ((RectTransform)canvas.transform).rect;
-        var box = canvas.gameObject.AddComponent<BoxCollider>();
+        var rect = ((RectTransform)go.transform).rect;
+        var box = go.AddComponent<BoxCollider>();
         box.center = rect.center;
-        box.size = new Vector3(rect.width, rect.height, 1f);
+        box.size = new Vector3(rect.width, rect.height, depth);
         box.isTrigger = true;
-        Debug.Log($"[Gaze] Canvas '{canvas.name}': added a Box Collider so the ray stops at the panel.", canvas);
-
-        if ((layers.value & (1 << canvas.gameObject.layer)) == 0)
-            Debug.LogWarning($"[Gaze] Canvas '{canvas.name}' is on layer '{LayerMask.LayerToName(canvas.gameObject.layer)}', " +
-                             "which isn't in Layers on GazeAnimatorTrigger, so the ray will still pass through it.", canvas);
+        WarnIfLayerIgnored(go, kind);
     }
 
-    static string LayersToText(LayerMask mask)
+    void WarnIfLayerIgnored(GameObject go, string kind)
     {
-        if (mask.value == ~0) return "Everything";
-        if (mask.value == 0) return "Nothing";
-        var names = new List<string>();
-        for (int i = 0; i < 32; i++)
-            if ((mask.value & (1 << i)) != 0)
-            {
-                string n = LayerMask.LayerToName(i);
-                names.Add(string.IsNullOrEmpty(n) ? i.ToString() : n);
-            }
-        return string.Join(", ", names);
+        if ((layers.value & (1 << go.layer)) == 0)
+            Debug.LogWarning($"[Gaze] {kind} '{go.name}' is on layer '{LayerMask.LayerToName(go.layer)}', " +
+                             "which isn't in Layers on GazeAnimatorTrigger, so the ray will ignore it.", go);
     }
 
     void CreateRing()
     {
-        ringRoot = new GameObject("GazeRing");
-        ringRoot.transform.SetParent(transform, false);
-        ringBack = CreateLine("Background", ringRoot.transform, 0f, true, 3101);
-        ringFill = CreateLine("Fill", ringRoot.transform, 0f, true, 3102);
+        ring = new GameObject("GazeRing");
+        ring.transform.SetParent(transform, false);
+
+        ringBack = CreateLine("Background", ring.transform, true, 3101);
         ringBack.loop = true;
         ringBack.startColor = ringBack.endColor = ringBackground;
+        ringBack.positionCount = ringSegments;
+
+        ringFill = CreateLine("Fill", ring.transform, true, 3102);
         ringFill.startColor = ringFill.endColor = ringColor;
         ringFill.sortingOrder = 1;
-        ringRoot.SetActive(false);
+
+        unitCircle = new Vector3[ringSegments + 1];
+        for (int i = 0; i <= ringSegments; i++)
+        {
+            float a = Mathf.PI * 0.5f - Mathf.PI * 2f * i / ringSegments;
+            unitCircle[i] = new Vector3(Mathf.Cos(a), Mathf.Sin(a), 0f);
+        }
+        backPositions = new Vector3[ringSegments];
+
+        ring.SetActive(false);
     }
 
-    void DrawRing(bool visible, Vector3 point, Vector3 viewDir, float distance, float fill)
+    void DrawRing(bool visible, Vector3 point, Vector3 dir, float distance)
     {
-        if (ringRoot == null) return;
-        if (ringRoot.activeSelf != visible) ringRoot.SetActive(visible);
+        if (ring == null) return;
+        if (ring.activeSelf != visible) ring.SetActive(visible);
         if (!visible) return;
 
-        ringRoot.transform.SetPositionAndRotation(point - viewDir * 0.02f, Quaternion.LookRotation(viewDir));
+        ring.transform.SetPositionAndRotation(point - dir * 0.02f, Quaternion.LookRotation(dir));
         float r = ringSize * distance;
         float w = ringThickness * distance;
-        SetArc(ringBack, 1f, r, w, false);
-        SetArc(ringFill, fill, r, w, true);
-        ringFill.enabled = fill > 0.001f;
-    }
 
-    void SetArc(LineRenderer lr, float fill, float r, float w, bool open)
-    {
-        int count = open ? Mathf.Max(2, Mathf.CeilToInt(ringSegments * fill) + 1) : ringSegments;
-        lr.positionCount = count;
-        lr.startWidth = lr.endWidth = w;
-        float span = open ? fill * Mathf.PI * 2f : Mathf.PI * 2f * (count - 1) / count;
+        for (int i = 0; i < ringSegments; i++) backPositions[i] = unitCircle[i] * r;
+        ringBack.SetPositions(backPositions);
+        ringBack.startWidth = ringBack.endWidth = w;
+
+        ringFill.enabled = progress > 0.001f;
+        if (!ringFill.enabled) return;
+
+        int count = Mathf.Max(2, Mathf.CeilToInt(ringSegments * progress) + 1);
+        float span = progress * Mathf.PI * 2f;
+        ringFill.positionCount = count;
+        ringFill.startWidth = ringFill.endWidth = w;
         for (int i = 0; i < count; i++)
         {
             float a = Mathf.PI * 0.5f - span * i / (count - 1);
-            lr.SetPosition(i, new Vector3(Mathf.Cos(a) * r, Mathf.Sin(a) * r, 0f));
+            ringFill.SetPosition(i, new Vector3(Mathf.Cos(a) * r, Mathf.Sin(a) * r, 0f));
         }
     }
 
-    static LineRenderer CreateLine(string name, Transform parent, float width, bool local, int renderQueue)
+    void Log(string message)
     {
-        var go = new GameObject(name);
-        go.transform.SetParent(parent, false);
-        var lr = go.AddComponent<LineRenderer>();
-        lr.positionCount = 2;
+        if (logChanges) Debug.Log("[Gaze] " + message);
+    }
+
+    static LineRenderer CreateLine(string name, Transform parent, bool local, int renderQueue)
+    {
+        var lr = new GameObject(name).AddComponent<LineRenderer>();
+        lr.transform.SetParent(parent, false);
         lr.useWorldSpace = !local;
-        lr.startWidth = lr.endWidth = width;
+        lr.positionCount = 2;
         lr.numCapVertices = 2;
-        lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        lr.shadowCastingMode = ShadowCastingMode.Off;
         lr.receiveShadows = false;
+
         var shader = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
-        if (shader != null)
-        {
-            lr.material = new Material(shader);
-            lr.material.renderQueue = renderQueue;
-        }
+        if (shader != null) lr.material = new Material(shader) { renderQueue = renderQueue };
         return lr;
     }
 }

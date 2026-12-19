@@ -31,6 +31,8 @@ public class CharacterSwitcher : MonoBehaviour
     [SerializeField] int startCharacter = 0;
     [Tooltip("The rig follows the View Anchor when it moves (e.g. the anchor is a child of a walking character). Position only.")]
     [SerializeField] bool followAnchor = true;
+    [Tooltip("Off: the rig keeps its own facing, so the switch panel stays to the side. On: wherever you are looking becomes the new facing.")]
+    [SerializeField] bool turnToHeadDirection = false;
 
     [Header("Switch panel")]
     [Tooltip("Optional: the canvas with the switch buttons. Hidden during the switch.")]
@@ -50,7 +52,8 @@ public class CharacterSwitcher : MonoBehaviour
     Material fadeMat;
     MeshRenderer fadeRenderer;
     Vector3 lastAnchorPos;
-    readonly List<LineRenderer> hiddenLines = new List<LineRenderer>();
+
+    Transform CurrentAnchor => Current >= 0 ? characters[Current].viewAnchor : null;
 
     void Awake()
     {
@@ -68,18 +71,16 @@ public class CharacterSwitcher : MonoBehaviour
         if (characters.Count == 0) { Debug.LogError("[Switch] The Characters list is empty.", this); yield break; }
 
         int first = Mathf.Clamp(startCharacter, 0, characters.Count - 1);
-        var anchor = characters[first].viewAnchor;
-        if (anchor == null) { Debug.LogError($"[Switch] '{characters[first].name}' has no View Anchor.", this); yield break; }
+        if (!HasAnchor(first)) yield break;
 
         Take(first);
-        PlaceEyes(anchor.position, Yaw(anchor.forward));
-        lastAnchorPos = anchor.position;
+        MoveTo(characters[first].viewAnchor);
     }
 
     void LateUpdate()
     {
-        if (!followAnchor || IsSwitching || Current < 0) return;
-        var anchor = characters[Current].viewAnchor;
+        if (!followAnchor || IsSwitching) return;
+        var anchor = CurrentAnchor;
         if (anchor == null) return;
         rig.position += anchor.position - lastAnchorPos;
         lastAnchorPos = anchor.position;
@@ -93,12 +94,7 @@ public class CharacterSwitcher : MonoBehaviour
     public void SwitchTo(int index)
     {
         if (IsSwitching || head == null || index == Current || index < 0 || index >= characters.Count) return;
-        if (characters[index].viewAnchor == null)
-        {
-            Debug.LogError($"[Switch] '{characters[index].name}' has no View Anchor.", this);
-            return;
-        }
-        IsSwitching = true;
+        if (!HasAnchor(index)) return;
         StartCoroutine(SwitchRoutine(index));
     }
 
@@ -109,33 +105,39 @@ public class CharacterSwitcher : MonoBehaviour
 
     IEnumerator SwitchRoutine(int next)
     {
+        IsSwitching = true;
         yield return null;
 
         if (logChanges) Debug.Log($"[Switch] {NameOf(Current)} -> {NameOf(next)}");
-        PauseGaze(true);
-        if (switchPanel != null) switchPanel.SetActive(false);
+        SetGaze(false);
 
-        var to = characters[next];
         yield return Fade(1f);
-
         Release(Current);
         Take(next);
-        PlaceEyes(to.viewAnchor.position, Yaw(to.viewAnchor.forward));
-        lastAnchorPos = to.viewAnchor.position;
+        MoveTo(characters[next].viewAnchor);
         yield return Fade(0f);
 
-        if (switchPanel != null) switchPanel.SetActive(true);
-        PauseGaze(false);
+        SetGaze(true);
         IsSwitching = false;
         Switched?.Invoke(next);
+    }
+
+    bool HasAnchor(int i)
+    {
+        if (characters[i].viewAnchor != null) return true;
+        Debug.LogError($"[Switch] '{characters[i].name}' has no View Anchor.", this);
+        return false;
     }
 
     void Take(int i)
     {
         Current = i;
+        if (gazeTrigger != null) gazeTrigger.SetOwner(i);
+
         var c = characters[i];
         SetVisible(c, false);
         c.onControlled?.Invoke();
+
         for (int k = 0; k < characters.Count; k++)
             if (characters[k].switchButton != null) characters[k].switchButton.interactable = k != Current;
     }
@@ -155,37 +157,33 @@ public class CharacterSwitcher : MonoBehaviour
             if (r != null) r.enabled = visible;
     }
 
-    void PlaceEyes(Vector3 eyes, float yaw)
+    void MoveTo(Transform anchor)
     {
-        rig.RotateAround(head.position, Vector3.up, Mathf.DeltaAngle(Yaw(head.forward), yaw));
-        rig.position += eyes - head.position;
+        float current = turnToHeadDirection ? Yaw(head.forward) : Yaw(rig.forward);
+        rig.RotateAround(head.position, Vector3.up, Mathf.DeltaAngle(current, Yaw(anchor.forward)));
+        rig.position += anchor.position - head.position;
+        lastAnchorPos = anchor.position;
     }
 
     static float Yaw(Vector3 dir) => Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
 
     string NameOf(int i) => i >= 0 && i < characters.Count ? characters[i].name : "nobody";
 
-    void PauseGaze(bool pause)
+    void SetGaze(bool on)
     {
-        if (gazeTrigger == null) return;
-        if (pause)
-        {
-            gazeTrigger.enabled = false;
-            hiddenLines.Clear();
-            foreach (var lr in gazeTrigger.GetComponentsInChildren<LineRenderer>())
-                if (lr.enabled) { lr.enabled = false; hiddenLines.Add(lr); }
-        }
-        else
-        {
-            foreach (var lr in hiddenLines)
-                if (lr != null) lr.enabled = true;
-            hiddenLines.Clear();
-            gazeTrigger.enabled = true;
-        }
+        if (switchPanel != null) switchPanel.SetActive(on);
+        if (gazeTrigger != null) gazeTrigger.enabled = on;
     }
 
     void CreateFade()
     {
+        var shader = fadeShader != null ? fadeShader : Shader.Find("Sprites/Default");
+        if (shader == null)
+        {
+            Debug.LogWarning("[Switch] No fade shader found, switching without a fade.", this);
+            return;
+        }
+
         var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
         go.name = "SwitchFade";
         go.layer = 2;
@@ -194,13 +192,6 @@ public class CharacterSwitcher : MonoBehaviour
         go.transform.localPosition = new Vector3(0f, 0f, 0.15f);
         go.transform.localScale = Vector3.one * 2f;
 
-        var shader = fadeShader != null ? fadeShader : Shader.Find("Sprites/Default");
-        if (shader == null)
-        {
-            Debug.LogWarning("[Switch] No fade shader found, switching without a fade.", this);
-            Destroy(go);
-            return;
-        }
         fadeMat = new Material(shader) { renderQueue = 5000 };
         fadeRenderer = go.GetComponent<MeshRenderer>();
         fadeRenderer.sharedMaterial = fadeMat;
@@ -211,7 +202,6 @@ public class CharacterSwitcher : MonoBehaviour
 
     void SetFade(float alpha)
     {
-        if (fadeMat == null) return;
         fadeMat.color = new Color(0f, 0f, 0f, alpha);
         fadeRenderer.enabled = alpha > 0.001f;
     }
